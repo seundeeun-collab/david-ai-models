@@ -1,0 +1,1 @@
+{"day": 1, "kernel": "david-ai-daily-a", "pushed_utc": "2026-12-10T00:40Z", "best_score": null, "best_day": null, "note": "Day N runs on kernel david-ai-daily-a when N is odd, david-ai-daily-b when even; each sources the other (day 1 sourced david-ai-instruct-finetune)."}
