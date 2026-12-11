@@ -1,0 +1,13 @@
+{
+  "n_layer": 8,
+  "n_head": 8,
+  "n_embd": 512,
+  "block_size": 512,
+  "bias": false,
+  "vocab_size": 50304,
+  "dropout": 0.0,
+  "iter_num": 46750,
+  "best_val_loss": 1.5637191534042358,
+  "tokenizer": "gpt2",
+  "prompt_format": "<|lang:TAG|>\n<comment with task>\n"
+}
