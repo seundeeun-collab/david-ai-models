@@ -1,0 +1,24 @@
+{
+  "n_layer": 8,
+  "n_head": 8,
+  "n_embd": 512,
+  "block_size": 512,
+  "bias": false,
+  "vocab_size": 50304,
+  "dropout": 0.0,
+  "iter_num": 46750,
+  "best_val_loss": 1.5637191534042358,
+  "tokenizer": "gpt2",
+  "prompt_format": "<|lang:TAG|>\n<comment with task>\n",
+  "parts": [
+    "model.int8.onnx.part00",
+    "model.int8.onnx.part01",
+    "model.int8.onnx.part02",
+    "model.int8.onnx.part03",
+    "model.int8.onnx.part04"
+  ],
+  "total_bytes": 77189760,
+  "sha256": "1936bcd1c239b7da34526dcf477fa3379abd97e21799e2137878ea885fdaa44f",
+  "run": "daily-day1",
+  "note": "Daily training day 1: code + English chat. Score 0.762 (code 0.733, English 0.833), val loss 1.564."
+}
