@@ -6,8 +6,8 @@
   "bias": false,
   "vocab_size": 50304,
   "dropout": 0.0,
-  "iter_num": 46750,
-  "best_val_loss": 1.5637191534042358,
+  "iter_num": 47250,
+  "best_val_loss": 1.521446704864502,
   "tokenizer": "gpt2",
   "prompt_format": "<|lang:TAG|>\n<comment with task>\n"
 }
