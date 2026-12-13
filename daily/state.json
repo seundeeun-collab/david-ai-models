@@ -1,1 +1,1 @@
-{"day": 2, "kernel": "david-ai-daily-b", "pushed_utc": "2026-12-12T02:05Z", "best_score": 0.762, "best_day": 1, "note": "Day N runs on kernel david-ai-daily-a when N is odd, david-ai-daily-b when even; each sources the other (day 1 sourced david-ai-instruct-finetune)."}
+{"day": 3, "kernel": "david-ai-daily-a", "pushed_utc": "2026-12-13T02:10Z", "best_score": 0.81, "best_day": 2, "note": "Day N runs on kernel david-ai-daily-a when N is odd, david-ai-daily-b when even; each sources the other (day 1 sourced david-ai-instruct-finetune)."}
