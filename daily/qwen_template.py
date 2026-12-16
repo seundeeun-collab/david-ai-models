@@ -100,7 +100,7 @@ def check_code(lang, t):   # strict: needs a code block, and python/js/go/rust/c
     return len(c.strip()) > 20
 def check_eng(q, a):
     if "grammar" in q: return bool(re.search(r"my friend and i went to school yesterday", a.lower()))
-    ls = [l for l in a.splitlines() if l.strip()]
+    ls = [l for l in a.splitlines() if l.strip() and not l.strip().startswith("```")]   # code fences are not repetition
     return len(a.split()) >= 15 and max([ls.count(l) for l in set(ls)] or [0]) < 3
 def run_tests(tag):
     res, txt = [], []
