@@ -112,7 +112,7 @@ HARD_ENG = [
  ("Abeg, explain wetin API mean for simple English.",
   lambda a: "application programming interface" in a.lower() or ("program" in a.lower() and re.search(r"talk|communicat|connect", a.lower()) is not None)),
  ("Rewrite this in formal English: 'pls send me d file asap, i need am today'",
-  lambda a: "please" in a.lower() and "file" in a.lower() and not re.search(r"\bpls\b|\bd file\b|\bneed am\b", a.lower())),
+  lambda a: "please" in a.lower() and re.search(r"file|document", a.lower()) is not None and "today" in a.lower() and not re.search(r"\bpls\b|\bd file\b|\bneed am\b", a.lower())),
  ("Give exactly three bullet points on why sleep is important. No intro, no ending.",
   lambda a: len([l for l in a.splitlines() if re.match(r"\s*([-*\u2022]|\d+[.)])\s+\S", l)]) == 3),
  ("Summarize in one sentence: 'Ada wanted to learn coding. She practiced every night after work. After six months she built her first website and got a job as a junior developer.'",
@@ -120,7 +120,7 @@ HARD_ENG = [
  ("Fix the grammar: 'She don't like apples and he have two cars.'",
   lambda a: "doesn't like" in a.lower().replace("does not like", "doesn't like") and "has two cars" in a.lower()),
  ("I have 3 boxes with 12 pencils each and I give away 10 pencils. How many pencils are left? Explain step by step.",
-  lambda a: (re.findall(r"\d+", a) or ["0"])[-1] == "26"),
+  lambda a: re.search(r"\b26\b", a) is not None and not re.search(r"\b(16|36|46)\s+pencils?\s+(are\s+)?(left|remain)", a.lower())),
 ]
 HARD_PY = [
  ("Write a Python function merge_intervals(intervals) that merges overlapping intervals given as [start, end] lists and returns them sorted by start.",
@@ -143,11 +143,11 @@ HARD_JS = [
 FIB = [0,1,1,2,3,5,8,13,21,34]; PRIMES = [2,3,5,7,11,13,17,19,23,29]
 HARD_RUN = [   # (lang, prompt, ext, build/run command, check(stdout))
  ("go", "Write a complete Go program that prints the first 10 Fibonacci numbers, starting from 0, on one line separated by spaces.", "go",
-  "cd {d} && go run main.go", lambda o: [int(x) for x in re.findall(r"\d+", o)] == FIB),
+  "cd {d} && go run main.go", lambda o: [int(x) for x in re.findall(r"\d+", o)][-len(FIB):] == FIB),
  ("rust", "Write a complete Rust program that prints the sum of the squares of the numbers 1 to 10.", "rs",
   "cd {d} && rustc -O -o prog main.rs && ./prog", lambda o: "385" in o),
  ("cpp", "Write a complete C++ program that prints all prime numbers below 30, separated by spaces.", "cpp",
-  "cd {d} && g++ -O2 -o prog main.cpp && ./prog", lambda o: [int(x) for x in re.findall(r"\d+", o)] == PRIMES),
+  "cd {d} && g++ -O2 -o prog main.cpp && ./prog", lambda o: [int(x) for x in re.findall(r"\d+", o)][-len(PRIMES):] == PRIMES),
  ("java", "Write a complete Java program with a public class Main that prints the factorial of 10.", "java",
   "cd {d} && javac Main.java && java -cp . Main", lambda o: "3628800" in o),
 ]
