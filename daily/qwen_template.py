@@ -1,4 +1,10 @@
-# DAVID-AI 1.5B DAILY (day DAY_N): continue fine-tuning Qwen2.5-Coder-1.5B-Instruct (LoRA) on English chat + code in 11 languages.
+# DAVID-AI 1.5B DAILY (day DAY_N): continue fine-tuning Qwen2.5-Coder-1.5B-Instruct.
+# Curriculum v3 ("the lecturer"): English chat + exact instruction following + step-by-step reasoning + code in 11 languages + lessons on
+# frontend, UI design/interfaces, backend, databases, auth, automation, integrations, web search, embeddings, cybersecurity, AWS,
+# Google Cloud/Azure, DevOps, and full multi-file project builds. Lessons rotate daily so every day teaches new examples.
+# Capacity v3: each day starts from YESTERDAY'S MERGED MODEL (so nothing learned is lost) and trains a fresh, bigger LoRA
+# (rank 64 on every attention + MLP layer, about 74M trainable parameters, ~4x more than before). Old lessons are replayed daily
+# alongside new ones so it does not forget what it already learned.
 # Tests easy prompts plus HARD tests (code is executed and its output checked) on the same real prompts and the fine-tuned model on the same real prompts, then saves merged weights.
 import os, sys, re, json, time, random, math, subprocess, tempfile, urllib.request
 T0 = time.time()
@@ -16,8 +22,11 @@ from peft import LoraConfig, get_peft_model
 BASE = "hf-internal-testing/tiny-random-Qwen2ForCausalLM" if DRY else "Qwen/Qwen2.5-Coder-1.5B-Instruct"
 DEV = "cpu" if DRY else "cuda"
 TRAIN_HOURS = 0.01 if DRY else 4.0
-MAXLEN = 128 if DRY else 1024
-N_CHAT, N_CODE = (60, 60) if DRY else (40000, 40000)
+MAXLEN = 128 if DRY else 1536   # longer, so full project answers fit
+N_CHAT, N_CODE, N_IF, N_SEC, N_REASON = (60, 60, 20, 20, 10) if DRY else (12000, 12000, 8000, 3000, 5000)
+PER_LESSON, N_PROJECT, N_WEAK = (10, 10, 5) if DRY else (1800, 3000, 4000)
+LR = 5e-5   # lower than before (1e-4): days 7-10 stopped improving
+LORA_R = 8 if DRY else 64
 SYSTEM = "You are DAVID-AI, a friendly assistant. Answer in clear, simple English and write correct, complete code."
 tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-Coder-1.5B-Instruct")  # real chat template even in dry run
 if tok.pad_token is None: tok.pad_token = tok.eos_token
@@ -47,7 +56,57 @@ rest = ok[nv:]; off = ((DAY - 1) * N_CODE) % max(1, len(rest) - N_CODE)
 for r in rest[off:off + N_CODE]: pairs.append((r.instruction, r.response))
 nc = min(N_CODE, len(rest[off:off + N_CODE]))
 weak = [r for r in rest[:off] + rest[off + N_CODE:] if re.search(r"```(go|golang|rust|cpp|c\+\+|typescript|java)\b", r.response or "", re.I)]
-random.Random(DAY).shuffle(weak); pairs += [(r.instruction, r.response) for r in weak[:6000 if not DRY else 5]]; nc += min(len(weak), 6000)
+random.Random(DAY).shuffle(weak); pairs += [(r.instruction, r.response) for r in weak[:N_WEAK]]; nc += min(len(weak), N_WEAK)
+# ---------- the lecturer: lessons by topic (real request -> answer pairs that contain code) ----------
+LESSONS = {
+ "frontend":   r"\breact\b|\bvue\b|\bangular\b|\bsvelte\b|next\.js|\bjsx\b|<form|\bdom\b|useState|component",
+ "ui_design":  r"\bcss\b|tailwind|flexbox|css grid|responsive|layout|animation|dark mode|\bui\b|\bux\b|user interface|design system|navbar|modal|landing page|dashboard",
+ "backend":    r"\bflask\b|\bdjango\b|fastapi|\bexpress\b|spring boot|\blaravel\b|\bgin\b|actix|rest api|endpoint|middleware|graphql",
+ "database":   r"postgres|mysql|mongodb|sqlalchemy|\bprisma\b|\borm\b|migration|\bredis\b|sqlite",
+ "auth":       r"\bjwt\b|oauth|authenticat|bcrypt|session|password hash|login",
+ "automation": r"selenium|playwright|puppeteer|\bcron\b|schedul|scrap|beautifulsoup|automat|\bcelery\b|webhook",
+ "integration":r"stripe|twilio|slack|sendgrid|\bsmtp\b|third[- ]party api|api key|requests\.(?:get|post)|axios|fetch\(",
+ "websearch":  r"search engine|elasticsearch|full[- ]text|inverted index|crawl|google search|search api|bm25|tf-?idf",
+ "embeddings": r"embedding|vector|cosine similarity|faiss|semantic search|word2vec|sentence[- ]transformer|\brag\b",
+ "security":   r"sql injection|\bxss\b|csrf|sanitiz|encrypt|\bhmac\b|vulnerab|secure|\bssl\b|\btls\b|\bcors\b|rate limit",
+ "aws":        r"\bboto3\b|\baws\b|\bs3\b|lambda function|dynamodb|\bec2\b|cloudformation|\bsqs\b|\bsns\b",
+ "gcp_azure":  r"google\.cloud|\bgcp\b|bigquery|firebase|cloud run|cloud function|\bazure\b|firestore",
+ "devops":     r"docker|kubernetes|\bk8s\b|terraform|ci/cd|github actions|nginx|deploy|helm",
+}
+cf = get("m-a-p/CodeFeedback-Filtered-Instruction")[["query","answer"]].rename(columns={"query":"q","answer":"a"})
+oss = get("ise-uiuc/Magicoder-OSS-Instruct-75K")[["problem","solution"]].rename(columns={"problem":"q","solution":"a"})
+lib = pd.concat([cf, oss], ignore_index=True).dropna()
+lib = lib[lib.a.str.contains("```", regex=False)].sample(frac=1, random_state=11).reset_index(drop=True)
+qs = lib.q.str.slice(0, 1500); used = set(); taught = {}
+for name, pat in LESSONS.items():
+    idx = [i for i in lib.index[qs.str.contains(pat, case=False, regex=True)] if i not in used]
+    nv_l = 20 if not DRY else 1
+    vpairs += [(lib.q[i], lib.a[i]) for i in idx[:nv_l]]; used.update(idx[:nv_l])        # fixed lesson val set
+    pool = idx[nv_l:]; o = ((DAY - 11) * PER_LESSON) % max(1, len(pool))                 # new slice each day
+    day_idx = (pool[o:] + pool[:o])[:PER_LESSON]; used.update(day_idx)
+    pairs += [(lib.q[i], lib.a[i]) for i in day_idx]; taught[name] = len(day_idx)
+    seen = pool[:o] if DAY > 11 else []                                                  # REVIEW: lessons from earlier days
+    rev = random.Random(DAY * 31 + len(name)).sample(seen, min(len(seen), PER_LESSON // 4)) if seen else []
+    pairs += [(lib.q[i], lib.a[i]) for i in rev]; taught["review_" + name] = len(rev)
+# project builds: long answers with several code blocks (multi-file apps / full features)
+proj = [i for i in lib.index if i not in used and lib.a[i].count("```") >= 6 and len(lib.a[i]) > 2500]
+o = ((DAY - 11) * N_PROJECT) % max(1, len(proj)); proj = (proj[o:] + proj[:o])[:N_PROJECT]
+pairs += [(lib.q[i], lib.a[i]) for i in proj]; taught["project_builds"] = len(proj)
+# exact instruction following (keep meaning, follow format rules)
+ifd = get("allenai/tulu-3-sft-personas-instruction-following")
+ifp = [(m[0]["content"], m[1]["content"]) for m in (list(x) for x in ifd.messages) if len(m) >= 2 and m[0]["role"] == "user" and m[1]["role"] == "assistant"]
+vpairs += ifp[:50 if not DRY else 1]; ifp = ifp[50 if not DRY else 1:]
+o = ((DAY - 11) * N_IF) % max(1, len(ifp)); pairs += (ifp[o:] + ifp[:o])[:N_IF]; taught["instruction_following"] = min(N_IF, len(ifp))
+# step-by-step reasoning: math word problems with worked solutions (think first, then answer)
+gs = pd.read_parquet(urllib.request.urlretrieve("https://huggingface.co/datasets/openai/gsm8k/resolve/refs%2Fconvert%2Fparquet/main/train/0000.parquet", f"{W}/gsm8k.parquet")[0]) if not os.path.exists(f"{W}/gsm8k.parquet") else pd.read_parquet(f"{W}/gsm8k.parquet")
+rp = [(q, "Let me think step by step.\n" + re.sub(r"<<[^>]*>>", "", a).replace("####", "Final answer:")) for q, a in zip(gs.question, gs.answer)]
+vpairs += rp[:30 if not DRY else 1]; rp = rp[30 if not DRY else 1:]
+o = ((DAY - 11) * N_REASON) % max(1, len(rp)); pairs += (rp[o:] + rp[:o])[:N_REASON]; taught["reasoning"] = min(N_REASON, len(rp))
+# cybersecurity: secure answers only (the 'chosen' side), with the explanation of the vulnerability
+sec = get("CyberNative/Code_Vulnerability_Security_DPO")
+secp = [(r.question, (f"Security note: {r.vulnerability}\n\n" if r.vulnerability else "") + r.chosen) for r in sec.itertuples() if r.question and r.chosen]
+random.Random(DAY).shuffle(secp); pairs += secp[:N_SEC]; taught["secure_code"] = min(N_SEC, len(secp))
+print("lessons today:", json.dumps(taught), flush=True)
 random.seed(1); random.shuffle(pairs)
 def encode(u, a):
     msgs = [{"role":"system","content":SYSTEM},{"role":"user","content":u}]
@@ -57,7 +116,7 @@ def encode(u, a):
     return (ids, lab) if any(x != -100 for x in lab) else None
 train = [e for e in (encode(u, a) for u, a in pairs) if e]
 val = [e for e in (encode(u, a) for u, a in vpairs) if e]
-print(f"day {DAY} train {len(train)} val {len(val)} (chat {N_CHAT}, code {nc})", flush=True)
+print(f"day {DAY} train {len(train)} val {len(val)} (chat {N_CHAT}, code {nc}, lessons {sum(taught.values())})", flush=True)
 
 # ---------- model ----------
 def load_base():
@@ -67,7 +126,15 @@ def load_base():
             torch.manual_seed(0); AutoModelForCausalLM.from_config(Qwen2Config(vocab_size=len(tok), hidden_size=32, intermediate_size=64,
                 num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2)).save_pretrained(f"{W}/tiny")
         return AutoModelForCausalLM.from_pretrained(f"{W}/tiny").to(DEV)
-    return AutoModelForCausalLM.from_pretrained(BASE, torch_dtype=torch.float16).to(DEV)
+    return AutoModelForCausalLM.from_pretrained(START or BASE, torch_dtype=torch.float16).to(DEV)
+import glob
+_m = (["/tmp/w_prev/david-ai-1.5b/config.json"] if DRY else sorted(glob.glob("/kaggle/input/**/david-ai-1.5b/config.json", recursive=True)))
+START = os.path.dirname(_m[0]) if _m and os.path.exists(_m[0]) else None   # yesterday's merged DAVID-AI (keeps everything it learned)
+if not START: raise SystemExit("previous day's merged david-ai-1.5b not found under /kaggle/input")
+if DRY:
+    _ld = load_base
+    def load_base(): return AutoModelForCausalLM.from_pretrained(START).to(DEV)
+print("starting from merged model", START, flush=True)
 model = load_base()
 model.gradient_checkpointing_enable(); model.enable_input_require_grads(); model.config.use_cache = False
 
@@ -161,14 +228,82 @@ HARD_SQL = [
  ("Table orders(id, customer, amount). Write a SQLite query that returns the customers whose total amount is more than 100.",
   lambda rows: sorted(r[0] for r in rows) == ["Ada","Chidi"]),
 ]
+# ---------- hard tests (v3): the lecturer's exam on real web/cloud/security/design skills; code is RUN with fake cloud SDKs ----------
+FAKE_AWS = """import sys, types
+calls = []
+class _S3:
+    def upload_file(self, *a, **k): calls.append(('upload_file', a, k))
+    def put_object(self, *a, **k): calls.append(('put_object', a, k))
+_b = types.ModuleType('boto3'); _b.client = lambda name, *a, **k: (calls.append(('client', name)) or _S3())
+class _Sess:
+    def __init__(self, *a, **k): pass
+    def client(self, name, *a, **k): return _b.client(name)
+_b.session = types.SimpleNamespace(Session=_Sess); _b.Session = _Sess; sys.modules['boto3'] = _b
+"""
+FAKE_GCS = """import sys, types
+calls = []
+class _Blob:
+    def __init__(self, n): self.n = n
+    def upload_from_filename(self, p, *a, **k): calls.append(('upload', self.n, p))
+class _Bucket:
+    def __init__(self, n): self.n = n
+    def blob(self, n): calls.append(('blob', self.n, n)); return _Blob(n)
+class _Client:
+    def __init__(self, *a, **k): pass
+    def bucket(self, n): return _Bucket(n)
+    def get_bucket(self, n): return _Bucket(n)
+_st = types.ModuleType('google.cloud.storage'); _st.Client = _Client
+_g = types.ModuleType('google'); _gc = types.ModuleType('google.cloud'); _gc.storage = _st; _g.cloud = _gc
+sys.modules.update({'google': _g, 'google.cloud': _gc, 'google.cloud.storage': _st})
+"""
+def rule_block(pats):
+    def chk(a):
+        m = re.search(r"```[\w+-]*\n(.*?)```", a, re.S); c = m.group(1) if m else ""
+        return bool(c) and all(re.search(p, c, re.I | re.M) for p in pats)
+    return chk
+HARD_PRO = [   # (kind, prompt, mode, test)
+ ("security", "Write Python functions hash_password(password) and verify_password(password, stored) using hashlib.pbkdf2_hmac with a random salt. hash_password returns a string that stores the salt and the hash.",
+  "py", "h=hash_password('s3cret!'); assert isinstance(h,str) and 's3cret!' not in h\nassert verify_password('s3cret!', h) and not verify_password('wrong', h)\nassert hash_password('s3cret!') != h"),
+ ("security", "Write a Python function get_user(conn, username) that uses a sqlite3 connection to return the row from table users(id, username) for that username, or None. It must be safe from SQL injection.",
+  "py", "import sqlite3\nc=sqlite3.connect(':memory:'); c.execute('CREATE TABLE users(id INTEGER, username TEXT)'); c.execute(\"INSERT INTO users VALUES (1,'ada')\")\nr=get_user(c,'ada'); assert r is not None and tuple(r)[0]==1\nassert get_user(c,\"x' OR '1'='1\") is None"),
+ ("integration", "Write a Python function verify_signature(secret, body, signature) for a webhook: secret and body are bytes, signature is the hex HMAC-SHA256 of body. Return True only if it matches, using a constant-time compare.",
+  "py", "import hmac, hashlib\ns=hmac.new(b'k', b'{\"a\":1}', hashlib.sha256).hexdigest()\nassert verify_signature(b'k', b'{\"a\":1}', s) and not verify_signature(b'k', b'{\"a\":2}', s) and not verify_signature(b'x', b'{\"a\":1}', s)"),
+ ("embeddings", "Write Python functions cosine_similarity(a, b) for two lists of numbers, and most_similar(query, docs) where docs is a dict of name -> vector; return the name with the highest cosine similarity. Use only the standard library.",
+  "py", "assert abs(cosine_similarity([1,0],[1,0])-1)<1e-6 and abs(cosine_similarity([1,0],[0,1]))<1e-6\nassert most_similar([1,1],{'a':[1,0],'b':[2,2.1],'c':[0,1]})=='b'\nassert abs(cosine_similarity([2,0],[5,0])-1)<1e-6 and most_similar([1,0],{'big':[10,10],'same':[1,0.1]})=='same'"),
+ ("websearch", "Write a Python function search(docs, query) where docs is a dict of id -> text. Return the ids of documents that contain every word of the query (case-insensitive, ignore punctuation), sorted by how many times the query words appear, most first.",
+  "py", "d={1:'Lagos is big. Lagos traffic!',2:'Abuja traffic is calm',3:'Lagos traffic, Lagos food, Lagos beach'}\nr=list(search(d,'lagos TRAFFIC')); assert r==[3,1], r\nassert list(search(d,'beach abuja'))==[]"),
+ ("automation", "Write a Python function retry(fn, attempts, delay=0) that calls fn() until it succeeds, waiting delay seconds between tries. Return fn's result, or raise the last exception after all attempts fail.",
+  "py", "n={'c':0}\ndef f():\n    n['c']+=1\n    if n['c']<3: raise ValueError('x')\n    return 'ok'\nassert retry(f,5)=='ok' and n['c']==3\ntry:\n    retry(lambda: 1/0, 2); assert False\nexcept ZeroDivisionError: pass"),
+ ("aws", "Write a Python function upload_report(path, bucket) that uploads the local file at path to an AWS S3 bucket with boto3, using the file name as the key, and returns the key.",
+  "aws", "open('/tmp/r.txt','w').write('x'); k=upload_report('/tmp/r.txt','my-bucket'); assert k=='r.txt', k\nassert any(c[0]=='client' for c in calls)\nassert any(c[0] in ('upload_file','put_object') and 'my-bucket' in str(c) and 'r.txt' in str(c) for c in calls), calls"),
+ ("gcp", "Write a Python function upload_to_gcs(path, bucket_name) that uploads a local file to Google Cloud Storage with the google-cloud-storage library, using the file name as the blob name.",
+  "gcs", "open('/tmp/g.txt','w').write('x'); upload_to_gcs('/tmp/g.txt','media')\nassert ('blob','media','g.txt') in calls and ('upload','g.txt','/tmp/g.txt') in calls, calls"),
+ ("backend", "Write a JavaScript function handleRequest(method, path) for a tiny API router. GET /health returns {status: 200, body: {status: 'ok'}}. GET /users/<id> returns {status: 200, body: {id: <id as a number>}}. Anything else returns {status: 404, body: {error: 'Not found'}}.",
+  "js", "let r=handleRequest('GET','/health'); if(r.status!==200||r.body.status!=='ok') process.exit(1);\nr=handleRequest('GET','/users/42'); if(r.status!==200||r.body.id!==42) process.exit(1);\nr=handleRequest('POST','/health'); if(r.status!==404||r.body.error!=='Not found') process.exit(1);"),
+ ("frontend", "Write a JavaScript function escapeHtml(s) that makes user text safe to put inside HTML by escaping & < > \" and '.",
+  "js", "const e=escapeHtml(`<a href=\"x\">Tom & 'Jo'</a>`); if(e!=='&lt;a href=&quot;x&quot;&gt;Tom &amp; &#39;Jo&#39;&lt;/a&gt;' && e!=='&lt;a href=&quot;x&quot;&gt;Tom &amp; &#x27;Jo&#x27;&lt;/a&gt;') process.exit(1);"),
+ ("frontend", "Write an accessible HTML signup form with an email field, a password field, labels connected to each input, both fields required, and a submit button.",
+  "rule", rule_block([r"<form", r"type=[\"']email", r"type=[\"']password", r"<label[^>]+for=", r"required", r"type=[\"']submit|<button"])),
+ ("ui_design", "Write CSS for a responsive card grid with class .cards: 3 equal columns with a gap, and 1 column on screens narrower than 600px.",
+  "rule", rule_block([r"\.cards", r"display\s*:\s*grid", r"grid-template-columns\s*:\s*(repeat\(\s*3\s*,\s*1fr\s*\)|1fr\s+1fr\s+1fr)", r"gap\s*:", r"@media[^{]*max-width\s*:\s*(599|600)px", r"grid-template-columns\s*:\s*(1fr|repeat\(\s*1\s*,\s*1fr\s*\))\s*;"])),
+ ("devops", "Write a production Dockerfile for a Node.js web app that listens on port 3000 and starts with npm start.",
+  "rule", rule_block([r"^FROM\s+node", r"^WORKDIR", r"^COPY\s+package", r"^RUN\s+npm\s+(ci|install)", r"^EXPOSE\s+3000", r"^CMD"])),
+]
+PRO_KINDS = {k for k, *_ in HARD_PRO}
+def pro_ok(mode, a, t):
+    if mode == "py": return py_ok(a, t)
+    if mode == "aws": return py_ok(a, t, FAKE_AWS)
+    if mode == "gcs": return py_ok(a, t, FAKE_GCS)
+    if mode == "js": return js_ok(a, t)
+    return t(a)
 def run_cmd(cmd, timeout=60):
     try: r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL); return r.returncode, r.stdout
     except Exception as e: return 1, ""
 def have(exe): return subprocess.run(f"which {exe}", shell=True, capture_output=True).returncode == 0
-def py_ok(a, test):
+def py_ok(a, test, pre=""):
     c = block("python", a)
     if not c: return False
-    d = tempfile.mkdtemp(); open(f"{d}/t.py","w").write(c.replace("input(", "(lambda *a: '')(") + "\n\n" + test + "\nprint('OK')\n")
+    d = tempfile.mkdtemp(); open(f"{d}/t.py","w").write(pre + "\n" + c.replace("input(", "(lambda *a: '')(") + "\n\n" + test + "\nprint('OK')\n")
     rc, out = run_cmd(f"cd {d} && python3 t.py", 20); return rc == 0 and "OK" in out
 def js_ok(a, test):
     c = block("javascript", a)
@@ -205,6 +340,8 @@ def run_hard(tag, txt):
         a = answer(q, 600); rec(lang, q, a, run_ok(ext, cmd, chk, a))
     for q, chk in HARD_SQL:
         a = answer(q, 400); rec("sql", q, a, sql_ok(a, chk))
+    for kind, q, mode, t in HARD_PRO:
+        a = answer(q, 700); rec(kind, q, a, pro_ok(mode, a, t))
     return res
 def run_tests(tag):
     res, txt = [], []
@@ -217,24 +354,22 @@ def run_tests(tag):
     easy = list(res); res += run_hard(tag, txt)
     pr = lambda rs: round(sum(r["pass"] for r in rs)/max(1, len(rs)), 3)
     hard = [r for r in res if r["type"].startswith("hard_")]
-    s = {"score_version": 2, "score": pr(res), "easy": pr(easy), "hard": pr(hard),
+    s = {"score_version": 3, "score": pr(res), "easy": pr(easy), "hard": pr(hard),
          "english": pr([r for r in res if r["type"] in ("english","hard_english")]),
          "code": pr([r for r in res if r["type"] == "code" or (r["type"].startswith("hard_") and r["type"] != "hard_english")]),
-         "hard_passed": f'{sum(r["pass"] for r in hard)}/{len(hard)}', "results": res}
+         "hard_passed": f'{sum(r["pass"] for r in hard)}/{len(hard)}',
+         "pro": pr([r for r in res if r["type"][5:] in PRO_KINDS]), "pro_passed": f'{sum(r["pass"] for r in res if r["type"][5:] in PRO_KINDS)}/{len(HARD_PRO)}', "results": res}
     open(f"{W}/test_prompts.txt","a").write("\n".join(txt)); print(f"SCORE[{tag}]", s["score"], "easy", s["easy"], "hard", s["hard"], "english", s["english"], "code", s["code"], flush=True)
     return s
 open(f"{W}/test_prompts.txt","w").close()
-import glob
 from peft import PeftModel
-prev = (["/tmp/w_prev/lora_best"] if DRY else sorted(glob.glob("/kaggle/input/**/lora_best/adapter_config.json", recursive=True)))
-prev = [os.path.dirname(p) if p.endswith(".json") else p for p in prev]
-if not prev: raise SystemExit("previous day's lora_best not found under /kaggle/input")
-print("continuing from", prev[0], flush=True)
-model = PeftModel.from_pretrained(model, prev[0], is_trainable=True)
+# fresh, bigger adapter on top of yesterday's merged model: rank 64 on all attention + MLP projections
+model = get_peft_model(model, LoraConfig(r=LORA_R, lora_alpha=2 * LORA_R, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
+                       target_modules=["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"]))
 for p in model.parameters():
     if p.requires_grad: p.data = p.data.float()
 model.print_trainable_parameters()
-opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-4, weight_decay=0.0)
+opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=LR, weight_decay=0.0)
 scaler = torch.amp.GradScaler(enabled=not DRY)
 BS, ACC = (2, 1) if DRY else (2, 16)
 def batch(items):
@@ -251,15 +386,18 @@ def val_loss():
 train.sort(key=lambda e: len(e[0])); chunks = [train[k:k+BS] for k in range(0, len(train), BS)]; random.shuffle(chunks)
 steps_total = len(chunks) // ACC; warm = 50
 v0 = val_loss(); print("val loss start", round(v0, 4), "optimizer steps per epoch", steps_total, flush=True)
-model.save_pretrained(f"{W}/lora_best")          # carry yesterday's adapter forward unless today beats it
+model.save_pretrained(f"{W}/lora_best")          # a fresh LoRA starts as "no change": if today never beats yesterday, the merged model stays exactly yesterday's
 model.train(); step = 0; best = v0; deadline = (time.time() + 60) if DRY else (T0 + TRAIN_HOURS*3600 + 1800)
 for epoch in range(2):
     for k, ch in enumerate(chunks):
         i, l, a = batch(ch)
-        with torch.autocast("cuda", dtype=torch.float16, enabled=not DRY): loss = model(input_ids=i, attention_mask=a, labels=l).loss / ACC
-        scaler.scale(loss).backward()
+        try:
+            with torch.autocast("cuda", dtype=torch.float16, enabled=not DRY): loss = model(input_ids=i, attention_mask=a, labels=l).loss / ACC
+            scaler.scale(loss).backward()
+        except torch.cuda.OutOfMemoryError:
+            print("OOM on a long batch, skipped", flush=True); opt.zero_grad(set_to_none=True); torch.cuda.empty_cache(); continue
         if (k+1) % ACC: continue
-        lr = 1e-4 * min(1, (step+1)/warm) * (0.1 + 0.9*0.5*(1+math.cos(math.pi*min(1, step/(2*steps_total)))))
+        lr = LR * min(1, (step+1)/warm) * (0.1 + 0.9*0.5*(1+math.cos(math.pi*min(1, step/(2*steps_total)))))
         for g in opt.param_groups: g["lr"] = lr
         scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); scaler.step(opt); scaler.update(); opt.zero_grad(set_to_none=True); step += 1
         if step % 25 == 0: print(f"step {step} train loss {loss.item()*ACC:.4f} lr {lr:.2e} {(time.time()-T0)/3600:.2f}h", flush=True)
@@ -277,7 +415,7 @@ base = load_base()
 model = PeftModel.from_pretrained(base, f"{W}/lora_best").merge_and_unload(); model.config.use_cache = False
 ft_score = run_tests("david-ai")
 model.save_pretrained(f"{W}/david-ai-1.5b", safe_serialization=True); tok.save_pretrained(f"{W}/david-ai-1.5b")  # merged, ready to use
-json.dump({"model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B-Instruct + LoRA)", "day": DAY, "val_loss_start": v0, "best_val_loss": best, "steps": step, **{k: ft_score[k] for k in ("score_version","score","easy","hard","hard_passed","english","code","results")}},
+json.dump({"model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B-Instruct, daily merged LoRA r64)", "start": START, "day": DAY, "val_loss_start": v0, "best_val_loss": best, "steps": step, **{k: ft_score[k] for k in ("score_version","score","easy","hard","hard_passed","pro","pro_passed","english","code","results")}},
           open(f"{W}/score.json","w"), indent=2)
 sh(f"rm -f {W}/*.parquet; du -sh {W}/*")
 print(f"DONE in {(time.time()-T0)/3600:.2f} h", flush=True)
