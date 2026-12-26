@@ -23,7 +23,7 @@ BASE = "hf-internal-testing/tiny-random-Qwen2ForCausalLM" if DRY else "Qwen/Qwen
 DEV = "cpu" if DRY else "cuda"
 TRAIN_HOURS = 0.01 if DRY else 4.0
 MAXLEN = 128 if DRY else 1536   # longer, so full project answers fit
-N_CHAT, N_CODE, N_IF, N_SEC, N_REASON = (60, 60, 20, 20, 10) if DRY else (12000, 12000, 8000, 3000, 5000)
+N_CHAT, N_CODE, N_IF, N_SEC, N_REASON = (60, 60, 20, 20, 10) if DRY else (12000, 12000, 8000, 1500, 5000)
 PER_LESSON, N_PROJECT, N_WEAK = (10, 10, 5) if DRY else (1800, 3000, 4000)
 LR = 5e-5   # lower than before (1e-4): days 7-10 stopped improving
 LORA_R = 8 if DRY else 64
@@ -104,7 +104,9 @@ vpairs += rp[:30 if not DRY else 1]; rp = rp[30 if not DRY else 1:]
 o = ((DAY - 11) * N_REASON) % max(1, len(rp)); pairs += (rp[o:] + rp[:o])[:N_REASON]; taught["reasoning"] = min(N_REASON, len(rp))
 # cybersecurity: secure answers only (the 'chosen' side), with the explanation of the vulnerability
 sec = get("CyberNative/Code_Vulnerability_Security_DPO")
-secp = [(r.question, (f"Security note: {r.vulnerability}\n\n" if r.vulnerability else "") + r.chosen) for r in sec.itertuples() if r.question and r.chosen]
+# day 11 lesson: a "Security note: <vulnerability>" prefix made it start every answer with a made-up flaw (and once write the
+# vulnerable code), so only the clean secure answer is taught now, and only for questions that do not ask for a vulnerability.
+secp = [(r.question, r.chosen) for r in sec.itertuples() if r.question and r.chosen and not re.search(r"vulnerab|exploit|insecure|buffer overflow", r.question, re.I)]
 random.Random(DAY).shuffle(secp); pairs += secp[:N_SEC]; taught["secure_code"] = min(N_SEC, len(secp))
 print("lessons today:", json.dumps(taught), flush=True)
 random.seed(1); random.shuffle(pairs)
