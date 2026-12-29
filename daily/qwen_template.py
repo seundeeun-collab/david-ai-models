@@ -5,6 +5,13 @@
 # Capacity v3: each day starts from YESTERDAY'S MERGED MODEL (so nothing learned is lost) and trains a fresh, bigger LoRA
 # (rank 64 on every attention + MLP layer, about 74M trainable parameters, ~4x more than before). Old lessons are replayed daily
 # alongside new ones so it does not forget what it already learned.
+# v4 "MASTER BRAIN" (from the user's master_ai_brain.py): (1) PRACTICE + SANDBOX: after training it solves real Python
+# problems (MBPP) with their unit tests run in a sandbox; passing answers go into a permanent SKILL LIBRARY (skills.jsonl +
+# brain.db with FTS5 search) and are trained on every later day; failures become MISTAKES whose correct reference answer is
+# taught next day. (2) AUTO-ADAPT: lessons for every failed test topic get extra examples next day; after 2 sessions with no new
+# best the script switches strategy (learning rate / boost) by itself. (3) KEEP-BEST: if today's model is clearly worse than the
+# best so far (score drop >= 0.03), today's weights are thrown away and the best model is passed on unchanged.
+# (4) LONGER SESSIONS: ~9.5 h of training per session (was 4 h).
 # Tests easy prompts plus HARD tests (code is executed and its output checked) on the same real prompts and the fine-tuned model on the same real prompts, then saves merged weights.
 import os, sys, re, json, time, random, math, subprocess, tempfile, urllib.request
 T0 = time.time()
@@ -21,11 +28,32 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 from peft import LoraConfig, get_peft_model
 BASE = "hf-internal-testing/tiny-random-Qwen2ForCausalLM" if DRY else "Qwen/Qwen2.5-Coder-1.5B-Instruct"
 DEV = "cpu" if DRY else "cuda"
-TRAIN_HOURS = 0.01 if DRY else 4.0
+TRAIN_HOURS = 0.01 if DRY else 9.5
 MAXLEN = 128 if DRY else 1536   # longer, so full project answers fit
 N_CHAT, N_CODE, N_IF, N_SEC, N_REASON = (60, 60, 20, 20, 10) if DRY else (12000, 12000, 8000, 1500, 5000)
 PER_LESSON, N_PROJECT, N_WEAK = (10, 10, 5) if DRY else (1800, 3000, 4000)
-LR = 5e-5   # lower than before (1e-4): days 7-10 stopped improving
+import glob
+# ---------- master brain: read yesterday's results, skills and mistakes, then adapt by itself ----------
+IN = "/tmp/w_prev" if DRY else "/kaggle/input"
+def find(name):
+    m = sorted(glob.glob(f"{IN}/**/{name}", recursive=True)); return m[0] if m else None
+prev = json.load(open(find("score.json"))) if find("score.json") else {}
+same = prev.get("score_version") == 3
+LINEAGE_BEST = prev.get("lineage_best", prev.get("score")) if same else None
+PLATEAU = prev.get("plateau", 0) if same else 0
+STRATS = [{"lr": 5e-5, "boost": 2}, {"lr": 3e-5, "boost": 3}, {"lr": 8e-5, "boost": 2}]
+SID = prev.get("strategy", 0)
+if PLATEAU >= 2: SID = (SID + 1) % len(STRATS); PLATEAU = 0; print("no gain for 2 sessions -> switching strategy to", STRATS[SID], flush=True)
+LR, BOOST = STRATS[SID]["lr"], STRATS[SID]["boost"]
+KIND2LESSON = {"security": ["security","auth"], "integration": ["integration","security"], "websearch": ["websearch"], "automation": ["automation"],
+  "aws": ["aws"], "gcp": ["gcp_azure"], "backend": ["backend"], "frontend": ["frontend","ui_design"], "ui_design": ["ui_design"],
+  "devops": ["devops"], "embeddings": ["embeddings"], "sql": ["database"], "go": ["backend"], "english": []}
+FAILED = sorted({r["type"][5:] for r in prev.get("results", []) if r["type"].startswith("hard_") and not r["pass"]})
+WEAK_LESSONS = sorted({l for k in FAILED for l in KIND2LESSON.get(k, [])})
+def jl(name): p = find(name); return [json.loads(x) for x in open(p)] if p else []
+SKILLS, MISTAKES = jl("skills.jsonl"), jl("mistakes.jsonl")
+print("master brain:", json.dumps({"lineage_best": LINEAGE_BEST, "plateau": PLATEAU, "strategy": STRATS[SID], "failed_topics": FAILED,
+      "boosted_lessons": WEAK_LESSONS, "skills_owned": len(SKILLS), "mistakes_to_fix": len(MISTAKES)}), flush=True)
 LORA_R = 8 if DRY else 64
 SYSTEM = "You are DAVID-AI, a friendly assistant. Answer in clear, simple English and write correct, complete code."
 tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-Coder-1.5B-Instruct")  # real chat template even in dry run
@@ -83,7 +111,7 @@ for name, pat in LESSONS.items():
     nv_l = 20 if not DRY else 1
     vpairs += [(lib.q[i], lib.a[i]) for i in idx[:nv_l]]; used.update(idx[:nv_l])        # fixed lesson val set
     pool = idx[nv_l:]; o = ((DAY - 11) * PER_LESSON) % max(1, len(pool))                 # new slice each day
-    day_idx = (pool[o:] + pool[:o])[:PER_LESSON]; used.update(day_idx)
+    day_idx = (pool[o:] + pool[:o])[:PER_LESSON * (BOOST if name in WEAK_LESSONS else 1)]; used.update(day_idx)
     pairs += [(lib.q[i], lib.a[i]) for i in day_idx]; taught[name] = len(day_idx)
     seen = pool[:o] if DAY > 11 else []                                                  # REVIEW: lessons from earlier days
     rev = random.Random(DAY * 31 + len(name)).sample(seen, min(len(seen), PER_LESSON // 4)) if seen else []
@@ -108,6 +136,8 @@ sec = get("CyberNative/Code_Vulnerability_Security_DPO")
 # vulnerable code), so only the clean secure answer is taught now, and only for questions that do not ask for a vulnerability.
 secp = [(r.question, r.chosen) for r in sec.itertuples() if r.question and r.chosen and not re.search(r"vulnerab|exploit|insecure|buffer overflow", r.question, re.I)]
 random.Random(DAY).shuffle(secp); pairs += secp[:N_SEC]; taught["secure_code"] = min(N_SEC, len(secp))
+pairs += [(x["q"], x["a"]) for x in SKILLS[-4000:]]; taught["verified_skills"] = min(4000, len(SKILLS))      # its own tested-correct code
+pairs += [(x["q"], x["a"]) for x in MISTAKES for _ in range(2)]; taught["mistake_fixes"] = 2 * len(MISTAKES)  # correct answers to what it got wrong
 print("lessons today:", json.dumps(taught), flush=True)
 random.seed(1); random.shuffle(pairs)
 def encode(u, a):
@@ -129,7 +159,6 @@ def load_base():
                 num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2)).save_pretrained(f"{W}/tiny")
         return AutoModelForCausalLM.from_pretrained(f"{W}/tiny").to(DEV)
     return AutoModelForCausalLM.from_pretrained(START or BASE, torch_dtype=torch.float16).to(DEV)
-import glob
 _m = (["/tmp/w_prev/david-ai-1.5b/config.json"] if DRY else sorted(glob.glob("/kaggle/input/**/david-ai-1.5b/config.json", recursive=True)))
 START = os.path.dirname(_m[0]) if _m and os.path.exists(_m[0]) else None   # yesterday's merged DAVID-AI (keeps everything it learned)
 if not START: raise SystemExit("previous day's merged david-ai-1.5b not found under /kaggle/input")
@@ -416,8 +445,52 @@ torch.cuda.empty_cache() if not DRY else None
 base = load_base()
 model = PeftModel.from_pretrained(base, f"{W}/lora_best").merge_and_unload(); model.config.use_cache = False
 ft_score = run_tests("david-ai")
-model.save_pretrained(f"{W}/david-ai-1.5b", safe_serialization=True); tok.save_pretrained(f"{W}/david-ai-1.5b")  # merged, ready to use
-json.dump({"model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B-Instruct, daily merged LoRA r64)", "start": START, "day": DAY, "val_loss_start": v0, "best_val_loss": best, "steps": step, **{k: ft_score[k] for k in ("score_version","score","easy","hard","hard_passed","pro","pro_passed","english","code","results")}},
+# ---------- master brain: practice in the sandbox, save skills forever, learn from mistakes ----------
+import sqlite3, shutil
+HARD_NAMES = set(re.findall(r"function (\w+)\(|functions (\w+)\(", " ".join(q for q, *_ in HARD_PY + [(p[1],) for p in HARD_PRO]))) 
+HARD_NAMES = {n for t in HARD_NAMES for n in t if n} | {"roman_to_int","merge_intervals","is_balanced","top_words","flatten","groupBy"}
+def mbpp():
+    out = []
+    for sp in ("train","test","validation","prompt"):
+        p = f"{W}/mbpp_{sp}.parquet"
+        if not os.path.exists(p): urllib.request.urlretrieve(f"https://huggingface.co/datasets/google-research-datasets/mbpp/resolve/refs%2Fconvert%2Fparquet/full/{sp}/0000.parquet", p)
+        out += list(pd.read_parquet(p).itertuples())
+    return [r for r in out if not any(n in r.code or n in r.text for n in HARD_NAMES)]
+probs = mbpp(); N_PR = 5 if DRY else 150; o = (DAY * N_PR) % len(probs); probs = (probs[o:] + probs[:o])[:N_PR]
+fixed = {x["q"] for x in MISTAKES}; owned = {x["q"] for x in SKILLS}
+todo = [x for x in MISTAKES] ; new_sk, new_mis, pp = [], [], 0
+os.path.exists(f"{W}/brain.db") or (find("brain.db") and shutil.copy(find("brain.db"), f"{W}/brain.db"))
+db = sqlite3.connect(f"{W}/brain.db")
+db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memory USING fts5(title, language, skill, lesson, code, kind)")
+db.execute("CREATE TABLE IF NOT EXISTS scores(skill TEXT PRIMARY KEY, pass_count INT DEFAULT 0, fail_count INT DEFAULT 0)")
+def remember(title, lesson, code, kind, ok):
+    db.execute("INSERT INTO memory VALUES (?,?,?,?,?,?)", (title[:120], "python", "mbpp", lesson[:3000], code, kind))
+    col = "pass_count" if ok else "fail_count"
+    db.execute(f"INSERT INTO scores(skill,{col}) VALUES('mbpp',1) ON CONFLICT(skill) DO UPDATE SET {col}={col}+1")
+items = [(x["q"], x.get("tests", ""), x["a"]) for x in MISTAKES] + [(f"{r.text}\nYour code must pass these tests:\n" + "\n".join(r.test_list), "\n".join(r.test_list), "```python\n" + r.code.strip() + "\n```") for r in probs]
+for q, tests, ref in items:
+    if time.time() > T0 + (11.3 * 3600 if not DRY else 10**9): print("practice stopped: session time limit", flush=True); break
+    if q in owned: continue
+    a = answer(q, 500); ok = bool(tests) and py_ok(a, tests); pp += ok
+    if ok: new_sk.append({"q": q, "a": a}); owned.add(q); remember(q, "Verified skill (tests passed)", block("python", a), "skill", True)
+    else: new_mis.append({"q": q, "a": ref, "tests": tests}); remember("MISTAKE: " + q, "Failed its tests; correct answer saved", block("python", ref) or "", "experience", False)
+db.commit(); db.close()
+SKILLS += new_sk
+with open(f"{W}/skills.jsonl", "w") as f: f.write("".join(json.dumps(x) + "\n" for x in SKILLS))
+with open(f"{W}/mistakes.jsonl", "w") as f: f.write("".join(json.dumps(x) + "\n" for x in new_mis[-1500:]))
+practice = f"{pp}/{len(new_sk) + len(new_mis)}"; print("practice passed", practice, "skills owned", len(SKILLS), "mistakes to fix", len(new_mis), flush=True)
+# ---------- keep-best: only pass on today's model if it is not clearly worse ----------
+rolled_back = LINEAGE_BEST is not None and ft_score["score"] < LINEAGE_BEST - 0.03
+if rolled_back:
+    print(f"today scored {ft_score['score']} vs best {LINEAGE_BEST}: keeping the best model, today's weights dropped", flush=True)
+    shutil.copytree(START, f"{W}/david-ai-1.5b")
+else:
+    model.save_pretrained(f"{W}/david-ai-1.5b", safe_serialization=True); tok.save_pretrained(f"{W}/david-ai-1.5b")  # merged, ready to use
+improved = LINEAGE_BEST is None or ft_score["score"] > LINEAGE_BEST
+new_best = ft_score["score"] if improved else LINEAGE_BEST
+json.dump({"model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B-Instruct, daily merged LoRA r64)", "start": START, "day": DAY, "val_loss_start": v0, "best_val_loss": best, "steps": step, "lineage_best": new_best, "plateau": 0 if improved else PLATEAU + 1, "strategy": SID,
+           "rolled_back": rolled_back, "practice_passed": practice, "skills_owned": len(SKILLS), "mistakes_to_fix": len(new_mis),
+           "boosted_lessons": WEAK_LESSONS, **{k: ft_score[k] for k in ("score_version","score","easy","hard","hard_passed","pro","pro_passed","english","code","results")}},
           open(f"{W}/score.json","w"), indent=2)
 sh(f"rm -f {W}/*.parquet; du -sh {W}/*")
 print(f"DONE in {(time.time()-T0)/3600:.2f} h", flush=True)
