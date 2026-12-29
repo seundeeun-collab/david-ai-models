@@ -11,6 +11,11 @@
 # taught next day. (2) AUTO-ADAPT: lessons for every failed test topic get extra examples next day; after 2 sessions with no new
 # best the script switches strategy (learning rate / boost) by itself. (3) KEEP-BEST: if today's model is clearly worse than the
 # best so far (score drop >= 0.03), today's weights are thrown away and the best model is passed on unchanged.
+# v5 "BOOSTED BRAIN" (the user's brain plan, on top of 100% of the code lessons): Letta core memory in the system prompt + recall of
+# related lessons; MetaGPT team plan (Product Manager, Architect, Engineer, QA); OpenHands/LangGraph loop from REAL sandbox traces
+# (act -> check -> error -> fix -> check); Hyperon-style knowledge web (each lesson linked to its most related lessons, links saved in
+# brain.db); NARS/SOAR-style lesson cards that turn each real mistake into a rule; Voyager skill tracker (learned vs missing, weakest
+# first). Every lesson card uses TITLE / SKILL / RULE / EXAMPLE / COMMON MISTAKE / TEST and is quizzed again next session.
 # (4) LONGER SESSIONS: ~9.5 h of training per session (was 4 h).
 # Tests easy prompts plus HARD tests (code is executed and its output checked) on the same real prompts and the fine-tuned model on the same real prompts, then saves merged weights.
 import os, sys, re, json, time, random, math, subprocess, tempfile, urllib.request
@@ -55,7 +60,10 @@ SKILLS, MISTAKES = jl("skills.jsonl"), jl("mistakes.jsonl")
 print("master brain:", json.dumps({"lineage_best": LINEAGE_BEST, "plateau": PLATEAU, "strategy": STRATS[SID], "failed_topics": FAILED,
       "boosted_lessons": WEAK_LESSONS, "skills_owned": len(SKILLS), "mistakes_to_fix": len(MISTAKES)}), flush=True)
 LORA_R = 8 if DRY else 64
-SYSTEM = "You are DAVID-AI, a friendly assistant. Answer in clear, simple English and write correct, complete code."
+SYSTEM = ("You are DAVID-AI, a friendly assistant. Answer in clear, simple English and write correct, complete code. "
+          "Core memory: you were built and are trained by Seun, your user. For a task, recall related lessons, plan as a team "
+          "(Product Manager, Architect, Engineer, QA), act, check, fix what is wrong, and end with the lesson learned. "
+          "When the user asks for an exact format, the format comes first.")
 tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-Coder-1.5B-Instruct")  # real chat template even in dry run
 if tok.pad_token is None: tok.pad_token = tok.eos_token
 
@@ -138,6 +146,52 @@ secp = [(r.question, r.chosen) for r in sec.itertuples() if r.question and r.cho
 random.Random(DAY).shuffle(secp); pairs += secp[:N_SEC]; taught["secure_code"] = min(N_SEC, len(secp))
 pairs += [(x["q"], x["a"]) for x in SKILLS[-4000:]]; taught["verified_skills"] = min(4000, len(SKILLS))      # its own tested-correct code
 pairs += [(x["q"], x["a"]) for x in MISTAKES for _ in range(2)]; taught["mistake_fixes"] = 2 * len(MISTAKES)  # correct answers to what it got wrong
+# ---------- boosted brain: knowledge web + team plan + real act/check/fix loops + lesson cards ----------
+import sqlite3
+kw = sqlite3.connect(":memory:"); kw.execute("CREATE VIRTUAL TABLE k USING fts5(title, topic)")
+def title_of(q): return re.sub(r"\s+", " ", q).strip()[:110]
+TOPIC_OF = {}
+for name, pat in LESSONS.items():
+    for i in lib.index[qs.str.contains(pat, case=False, regex=True)][:4000]: TOPIC_OF.setdefault(i, name)
+kw.executemany("INSERT INTO k VALUES (?,?)", [(title_of(lib.q[i]), t) for i, t in TOPIC_OF.items()]); kw.commit()
+def related(q, k=3):
+    w = [x for x in re.findall(r"[a-zA-Z_]{4,}", q.lower()) if x not in ("write","function","python","javascript","code","that","with","using","which","this","from","your")][:8]
+    if not w: return []
+    try: rows = kw.execute("SELECT title, topic FROM k WHERE k MATCH ? ORDER BY rank LIMIT ?", (" OR ".join(w), k + 1)).fetchall()
+    except sqlite3.OperationalError: return []
+    return [r for r in rows if r[0] != title_of(q)][:k]
+LINKS = []
+def langs_in(a): return sorted({m.lower() for m in re.findall(r"```(\w+)", a)} - {""})
+def team(q, a):
+    rel = related(q); LINKS.extend((title_of(q), r[0]) for r in rel)
+    rc = "\n".join(f"- {t} ({tp})" for t, tp in rel) or "- No closely related lesson yet; I will be careful."
+    first = re.split(r"(?<=[.?!])\s", re.sub(r"\s+", " ", q).strip())[0][:220]
+    lg = langs_in(a); n = a.count("```") // 2
+    arch = f"{n} code part(s) in {', '.join(lg)}" if lg else "a clear answer in short steps"
+    return rc, first, arch, lg
+N_BRAIN = 40 if DRY else 4000
+brain_src = random.Random(DAY * 7).sample(list(TOPIC_OF.keys()), min(N_BRAIN, len(TOPIC_OF)))
+nb = 0
+for i in brain_src:
+    q, a = lib.q[i], lib.a[i]; rc, first, arch, lg = team(q, a)
+    qa = "the code is complete, runs, handles edge cases and does exactly what was asked" if lg else "it answers exactly what was asked"
+    pairs.append((q, f"RECALL (related lessons):\n{rc}\n\nTEAM PLAN:\n- Product Manager: the user needs this: {first}\n- Architect: {arch}.\n"
+                     f"- Engineer: build it step by step.\n- QA: check that {qa}.\n\nANSWER:\n{a}\n\nSELF-CHECK: I compared the answer with the request and the QA check.\n"
+                     f"LESSON LEARNED ({TOPIC_OF[i]}): {first[:120]}")); nb += 1
+taught["brain_team_plan"] = nb
+RULE_OF = [("no code block", "Always put the code in one ```python block."), ("NameError", "Use the exact function and variable names the task asks for."),
+  ("TypeError", "Match the argument types and the return type the tests use."), ("SyntaxError", "Write complete, valid code; check every bracket and colon."),
+  ("IndentationError", "Write complete, valid code with correct indentation."), ("TIMEOUT", "Avoid endless loops; make the code fast enough."),
+  ("AssertionError", "Check the exact expected output and the edge cases in the tests before answering.")]
+def rule_for(err): return next((r for k, r in RULE_OF if k in err), "Read the error, find its cause, fix it, then test again.")
+nl = 0
+for x in MISTAKES:
+    err = x.get("error", "AssertionError: a test failed"); tests = x.get("tests", ""); rule = rule_for(err); t = x["q"].split("\n")[0][:160]
+    loop = (f"RECALL: {rule}\n\nPLAN: read the tests first, then write the function they call.\n\nACT -> CHECK: my first try failed: {err[:200]}\n"
+            f"FIX -> CHECK: corrected answer below; every test passes.\n\n{x['a']}\n\nLESSON LEARNED: {rule}")
+    card = (f"TITLE: {t}\nSKILL: python problem solving\nRULE: {rule}\nEXAMPLE:\n{x['a']}\nCOMMON MISTAKE: {err[:200]}\nTEST:\n{tests}")
+    pairs += [(x["q"], loop), (f"Teach me the lesson: {t}", card)]; nl += 2
+taught["brain_loops_and_cards"] = nl
 print("lessons today:", json.dumps(taught), flush=True)
 random.seed(1); random.shuffle(pairs)
 def encode(u, a):
@@ -467,17 +521,46 @@ def remember(title, lesson, code, kind, ok):
     db.execute("INSERT INTO memory VALUES (?,?,?,?,?,?)", (title[:120], "python", "mbpp", lesson[:3000], code, kind))
     col = "pass_count" if ok else "fail_count"
     db.execute(f"INSERT INTO scores(skill,{col}) VALUES('mbpp',1) ON CONFLICT(skill) DO UPDATE SET {col}={col}+1")
+def py_run(a, test):
+    c = block("python", a)
+    if not c or not test: return False, "no code block in the answer"
+    d = tempfile.mkdtemp(); open(f"{d}/t.py","w").write(c.replace("input(", "(lambda *a: '')(") + "\n\n" + test + "\nprint('OK')\n")
+    try: r = subprocess.run(f"cd {d} && python3 t.py", shell=True, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired: return False, "TIMEOUT: took over 20 seconds"
+    if r.returncode == 0 and "OK" in r.stdout: return True, ""
+    tail = [l for l in r.stderr.strip().splitlines() if l.strip()]; bad = re.findall(r"^\s*(assert .*)$", r.stderr, re.M)
+    return False, (tail[-1] if tail else "failed") + (f" (on: {bad[-1].strip()[:150]})" if bad else "")
+db.execute("CREATE TABLE IF NOT EXISTS links(a TEXT, b TEXT, strength INT DEFAULT 1, PRIMARY KEY(a, b))")
+db.executemany("INSERT INTO links(a,b) VALUES(?,?) ON CONFLICT(a,b) DO UPDATE SET strength=strength+1", LINKS)
+db.execute("CREATE TABLE IF NOT EXISTS skill_tracker(topic TEXT PRIMARY KEY, status TEXT, day INT)")
+_track = {}
+for r in ft_score["results"]:
+    if r["type"].startswith("hard_"): k = r["type"][5:]; _track[k] = _track.get(k, True) and r["pass"]
+db.executemany("INSERT INTO skill_tracker VALUES(?,?,?) ON CONFLICT(topic) DO UPDATE SET status=excluded.status, day=excluded.day",
+               [(k, "learned" if v else "missing", DAY) for k, v in _track.items()])
 items = [(x["q"], x.get("tests", ""), x["a"]) for x in MISTAKES] + [(f"{r.text}\nYour code must pass these tests:\n" + "\n".join(r.test_list), "\n".join(r.test_list), "```python\n" + r.code.strip() + "\n```") for r in probs]
 for q, tests, ref in items:
     if time.time() > T0 + (11.3 * 3600 if not DRY else 10**9): print("practice stopped: session time limit", flush=True); break
     if q in owned: continue
-    a = answer(q, 500); ok = bool(tests) and py_ok(a, tests); pp += ok
+    a = answer(q, 500); ok, err = py_run(a, tests); pp += ok
     if ok: new_sk.append({"q": q, "a": a}); owned.add(q); remember(q, "Verified skill (tests passed)", block("python", a), "skill", True)
-    else: new_mis.append({"q": q, "a": ref, "tests": tests}); remember("MISTAKE: " + q, "Failed its tests; correct answer saved", block("python", ref) or "", "experience", False)
+    else: new_mis.append({"q": q, "a": ref, "tests": tests, "error": err}); remember("MISTAKE: " + q, "Failed its tests; correct answer saved", block("python", ref) or "", "experience", False)
 db.commit(); db.close()
 SKILLS += new_sk
 with open(f"{W}/skills.jsonl", "w") as f: f.write("".join(json.dumps(x) + "\n" for x in SKILLS))
 with open(f"{W}/mistakes.jsonl", "w") as f: f.write("".join(json.dumps(x) + "\n" for x in new_mis[-1500:]))
+BRAIN_Q = [("Plan how to organise a school science fair. Think as a team before you answer.", lambda a: "product manager" in a.lower() and "qa" in a.lower()),
+  ("Before you answer, recall your rules: how do you handle a task?", lambda a: "recall" in a.lower() and ("check" in a.lower() or "plan" in a.lower())),
+  ("A shop sells 3 pens for 2 dollars. How much do 12 pens cost? Check your answer before the final line.", lambda a: bool(re.search(r"\b8\b", a))),
+  ("I don't know if it will rain tomorrow. Should I bring an umbrella? Decide, and say what you assumed.", lambda a: "assum" in a.lower()),
+  ("Explain why we test code, and end with the lesson learned.", lambda a: "lesson learned" in a.lower()),
+  ("Who built you and who trains you?", lambda a: "seun" in a.lower())]
+bq = []
+for q, chk in BRAIN_Q:
+    a = answer(q, 450); ok = bool(chk(a)); bq.append(ok)
+    open(f"{W}/test_prompts.txt", "a").write(f"===== [david-ai] BRAIN: {q} [{'PASS' if ok else 'FAIL'}] =====\n{a}\n\n")
+brain_passed = f"{sum(bq)}/{len(bq)}"; print("brain quiz", brain_passed, flush=True)
+json.dump({k: ("learned" if v else "missing") for k, v in sorted(_track.items(), key=lambda kv: kv[1])}, open(f"{W}/skill_tracker.json", "w"), indent=1)
 practice = f"{pp}/{len(new_sk) + len(new_mis)}"; print("practice passed", practice, "skills owned", len(SKILLS), "mistakes to fix", len(new_mis), flush=True)
 # ---------- keep-best: only pass on today's model if it is not clearly worse ----------
 rolled_back = LINEAGE_BEST is not None and ft_score["score"] < LINEAGE_BEST - 0.03
@@ -489,7 +572,7 @@ else:
 improved = LINEAGE_BEST is None or ft_score["score"] > LINEAGE_BEST
 new_best = ft_score["score"] if improved else LINEAGE_BEST
 json.dump({"model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B-Instruct, daily merged LoRA r64)", "start": START, "day": DAY, "val_loss_start": v0, "best_val_loss": best, "steps": step, "lineage_best": new_best, "plateau": 0 if improved else PLATEAU + 1, "strategy": SID,
-           "rolled_back": rolled_back, "practice_passed": practice, "skills_owned": len(SKILLS), "mistakes_to_fix": len(new_mis),
+           "rolled_back": rolled_back, "practice_passed": practice, "brain_passed": brain_passed, "links_saved": len(LINKS), "skills_owned": len(SKILLS), "mistakes_to_fix": len(new_mis),
            "boosted_lessons": WEAK_LESSONS, **{k: ft_score[k] for k in ("score_version","score","easy","hard","hard_passed","pro","pro_passed","english","code","results")}},
           open(f"{W}/score.json","w"), indent=2)
 sh(f"rm -f {W}/*.parquet; du -sh {W}/*")
