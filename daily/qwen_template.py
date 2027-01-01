@@ -1,4 +1,10 @@
-# DAVID-AI 1.5B DAILY (day DAY_N): continue fine-tuning Qwen2.5-Coder-1.5B-Instruct.
+# DAVID-AI 9B DAILY (day DAY_N): QLoRA fine-tuning of Yi-Coder-9B-Chat (01-ai, Apache-2.0) on one free T4.
+# v6 "9B" (from day 17, the user's choice): base Yi-Coder-9B-Chat loaded in 4-bit NF4 (bitsandbytes, double quant, fp16 compute);
+# a rank-32 LoRA on every attention + MLP layer is trained and CARRIED from day to day (yesterday's adapter is loaded and trained
+# further; nothing is merged, so the output is the adapter folder david-ai-9b-lora). Same lessons, brain curriculum and tests as v5;
+# scores use score_version 4 (new model line, not compared with the 1.5B scores). Skills, mistakes and brain.db carry over from 1.5B.
+# A 9B model trains about 5x slower than 1.5B, so each session sees a random, proportional share of the lessons (code stays 100% of its share).
+# ---- earlier history (1.5B) ----
 # Curriculum v3 ("the lecturer"): English chat + exact instruction following + step-by-step reasoning + code in 11 languages + lessons on
 # frontend, UI design/interfaces, backend, databases, auth, automation, integrations, web search, embeddings, cybersecurity, AWS,
 # Google Cloud/Azure, DevOps, and full multi-file project builds. Lessons rotate daily so every day teaches new examples.
@@ -18,7 +24,8 @@
 # first). Every lesson card uses TITLE / SKILL / RULE / EXAMPLE / COMMON MISTAKE / TEST and is quizzed again next session.
 # (4) LONGER SESSIONS: ~9.5 h of training per session (was 4 h).
 # Tests easy prompts plus HARD tests (code is executed and its output checked) on the same real prompts and the fine-tuned model on the same real prompts, then saves merged weights.
-import os, sys, re, json, time, random, math, subprocess, tempfile, urllib.request
+import os, sys, re, json, time, random, math, subprocess, tempfile, urllib.request, gc
+os.environ.setdefault("HF_HOME", "/tmp/hf")
 T0 = time.time()
 DRY = os.environ.get("DRY") == "1"
 DAY = int(os.environ.get("DAY", "DAY_N"))
@@ -26,14 +33,14 @@ W = "/tmp/w" if DRY else "/kaggle/working"; os.makedirs(W, exist_ok=True); os.ch
 def sh(c): print("$", c, flush=True); return subprocess.run(c, shell=True).returncode
 if not DRY:
     sh("nvidia-smi --query-gpu=name,memory.total --format=csv")
-    sh("pip install -q peft==0.13.2")
+    sh("pip install -q peft==0.13.2 \"bitsandbytes>=0.43.3\" sentencepiece")
     sh("(apt-get -qq update && apt-get -qq install -y golang-go rustc default-jdk-headless) >/dev/null 2>&1 || echo compilers-install-failed")
 import torch, pandas as pd
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from peft import LoraConfig, get_peft_model
-BASE = "hf-internal-testing/tiny-random-Qwen2ForCausalLM" if DRY else "Qwen/Qwen2.5-Coder-1.5B-Instruct"
+BASE = "01-ai/Yi-Coder-9B-Chat"
 DEV = "cpu" if DRY else "cuda"
-TRAIN_HOURS = 0.01 if DRY else 9.5
+TRAIN_HOURS = 0.01 if DRY else 7.5   # 9B: tests + practice are slower, so training ends ~8 h in
 MAXLEN = 128 if DRY else 1536   # longer, so full project answers fit
 N_CHAT, N_CODE, N_IF, N_SEC, N_REASON = (60, 60, 20, 20, 10) if DRY else (12000, 12000, 8000, 1500, 5000)
 PER_LESSON, N_PROJECT, N_WEAK = (10, 10, 5) if DRY else (1800, 3000, 4000)
@@ -43,7 +50,8 @@ IN = "/tmp/w_prev" if DRY else "/kaggle/input"
 def find(name):
     m = sorted(glob.glob(f"{IN}/**/{name}", recursive=True)); return m[0] if m else None
 prev = json.load(open(find("score.json"))) if find("score.json") else {}
-same = prev.get("score_version") == 3
+SV = 4
+same = prev.get("score_version") == SV
 LINEAGE_BEST = prev.get("lineage_best", prev.get("score")) if same else None
 PLATEAU = prev.get("plateau", 0) if same else 0
 STRATS = [{"lr": 5e-5, "boost": 2}, {"lr": 3e-5, "boost": 3}, {"lr": 8e-5, "boost": 2}]
@@ -59,13 +67,15 @@ def jl(name): p = find(name); return [json.loads(x) for x in open(p)] if p else 
 SKILLS, MISTAKES = jl("skills.jsonl"), jl("mistakes.jsonl")
 print("master brain:", json.dumps({"lineage_best": LINEAGE_BEST, "plateau": PLATEAU, "strategy": STRATS[SID], "failed_topics": FAILED,
       "boosted_lessons": WEAK_LESSONS, "skills_owned": len(SKILLS), "mistakes_to_fix": len(MISTAKES)}), flush=True)
-LORA_R = 8 if DRY else 64
+LORA_R = 8 if DRY else 32
 SYSTEM = ("You are DAVID-AI, a friendly assistant. Answer in clear, simple English and write correct, complete code. "
           "Core memory: you were built and are trained by Seun, your user. For a task, recall related lessons, plan as a team "
           "(Product Manager, Architect, Engineer, QA), act, check, fix what is wrong, and end with the lesson learned. "
           "When the user asks for an exact format, the format comes first.")
-tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-Coder-1.5B-Instruct")  # real chat template even in dry run
+tok = AutoTokenizer.from_pretrained(BASE)  # real Yi chat template (ChatML) even in dry run
+END = "<|im_end|>" if "<|im_end|>" in tok.get_vocab() else tok.eos_token
 if tok.pad_token is None: tok.pad_token = tok.eos_token
+tok.padding_side = "left"
 
 # ---------- data ----------
 HF = "https://huggingface.co/datasets/{}/resolve/refs%2Fconvert%2Fparquet/default/train/{:04d}.parquet"
@@ -197,30 +207,30 @@ random.seed(1); random.shuffle(pairs)
 def encode(u, a):
     msgs = [{"role":"system","content":SYSTEM},{"role":"user","content":u}]
     p = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-    pi = tok(p, add_special_tokens=False)["input_ids"]; ai = tok(a + "<|im_end|>", add_special_tokens=False)["input_ids"]
+    pi = tok(p, add_special_tokens=False)["input_ids"]; ai = tok(a + END, add_special_tokens=False)["input_ids"]
     ids = (pi + ai)[:MAXLEN]; lab = ([-100]*len(pi) + ai)[:MAXLEN]   # learn only the assistant's answer
     return (ids, lab) if any(x != -100 for x in lab) else None
 train = [e for e in (encode(u, a) for u, a in pairs) if e]
 val = [e for e in (encode(u, a) for u, a in vpairs) if e]
 print(f"day {DAY} train {len(train)} val {len(val)} (chat {N_CHAT}, code {nc}, lessons {sum(taught.values())})", flush=True)
 
-# ---------- model ----------
+# ---------- model (4-bit QLoRA) ----------
+from peft import PeftModel, prepare_model_for_kbit_training
 def load_base():
     if DRY:
-        from transformers import Qwen2Config
+        from transformers import LlamaConfig
         if not os.path.exists(f"{W}/tiny"):
-            torch.manual_seed(0); AutoModelForCausalLM.from_config(Qwen2Config(vocab_size=len(tok), hidden_size=32, intermediate_size=64,
+            torch.manual_seed(0); AutoModelForCausalLM.from_config(LlamaConfig(vocab_size=len(tok), hidden_size=32, intermediate_size=64,
                 num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2)).save_pretrained(f"{W}/tiny")
         return AutoModelForCausalLM.from_pretrained(f"{W}/tiny").to(DEV)
-    return AutoModelForCausalLM.from_pretrained(START or BASE, torch_dtype=torch.float16).to(DEV)
-_m = (["/tmp/w_prev/david-ai-1.5b/config.json"] if DRY else sorted(glob.glob("/kaggle/input/**/david-ai-1.5b/config.json", recursive=True)))
-START = os.path.dirname(_m[0]) if _m and os.path.exists(_m[0]) else None   # yesterday's merged DAVID-AI (keeps everything it learned)
-if not START: raise SystemExit("previous day's merged david-ai-1.5b not found under /kaggle/input")
-if DRY:
-    _ld = load_base
-    def load_base(): return AutoModelForCausalLM.from_pretrained(START).to(DEV)
-print("starting from merged model", START, flush=True)
+    from transformers import BitsAndBytesConfig
+    q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.float16)
+    return AutoModelForCausalLM.from_pretrained(BASE, quantization_config=q, torch_dtype=torch.float16, device_map={"": 0}, low_cpu_mem_usage=True)
+_m = sorted(glob.glob(f"{IN}/**/david-ai-9b-lora/adapter_config.json", recursive=True))
+START = os.path.dirname(_m[0]) if _m else None   # yesterday's 9B adapter (keeps everything it learned); None on the first 9B day
+print("starting from", START or "a fresh LoRA on Yi-Coder-9B-Chat (first 9B day)", flush=True)
 model = load_base()
+if not DRY: model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
 model.gradient_checkpointing_enable(); model.enable_input_require_grads(); model.config.use_cache = False
 
 ENG = ["Hello, who are you?", "Correct my grammar: me and my friend goes to school yesterday.",
@@ -439,7 +449,7 @@ def run_tests(tag):
     easy = list(res); res += run_hard(tag, txt)
     pr = lambda rs: round(sum(r["pass"] for r in rs)/max(1, len(rs)), 3)
     hard = [r for r in res if r["type"].startswith("hard_")]
-    s = {"score_version": 3, "score": pr(res), "easy": pr(easy), "hard": pr(hard),
+    s = {"score_version": SV, "score": pr(res), "easy": pr(easy), "hard": pr(hard),
          "english": pr([r for r in res if r["type"] in ("english","hard_english")]),
          "code": pr([r for r in res if r["type"] == "code" or (r["type"].startswith("hard_") and r["type"] != "hard_english")]),
          "hard_passed": f'{sum(r["pass"] for r in hard)}/{len(hard)}',
@@ -447,31 +457,31 @@ def run_tests(tag):
     open(f"{W}/test_prompts.txt","a").write("\n".join(txt)); print(f"SCORE[{tag}]", s["score"], "easy", s["easy"], "hard", s["hard"], "english", s["english"], "code", s["code"], flush=True)
     return s
 open(f"{W}/test_prompts.txt","w").close()
-from peft import PeftModel
-# fresh, bigger adapter on top of yesterday's merged model: rank 64 on all attention + MLP projections
-model = get_peft_model(model, LoraConfig(r=LORA_R, lora_alpha=2 * LORA_R, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
+# continue yesterday's adapter if there is one, else a fresh rank-32 adapter on all attention + MLP projections
+if START: model = PeftModel.from_pretrained(model, START, is_trainable=True)
+else: model = get_peft_model(model, LoraConfig(r=LORA_R, lora_alpha=2 * LORA_R, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
                        target_modules=["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"]))
 for p in model.parameters():
     if p.requires_grad: p.data = p.data.float()
 model.print_trainable_parameters()
 opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=LR, weight_decay=0.0)
 scaler = torch.amp.GradScaler(enabled=not DRY)
-BS, ACC = (2, 1) if DRY else (2, 16)
+BS, ACC = (2, 1) if DRY else (2, 8)
 def batch(items):
     L = max(len(i) for i, _ in items)
     ids = torch.tensor([i + [tok.pad_token_id]*(L-len(i)) for i, _ in items]); lab = torch.tensor([l + [-100]*(L-len(l)) for _, l in items])
     att = torch.tensor([[1]*len(i) + [0]*(L-len(i)) for i, _ in items]); return ids.to(DEV), lab.to(DEV), att.to(DEV)
 @torch.no_grad()
 def val_loss():
-    model.eval(); tot = 0
-    for k in range(0, len(val), BS):
-        i, l, a = batch(val[k:k+BS])
+    model.eval(); tot = 0; vv = val[:300]   # fixed first 300 (9B is slow)
+    for k in range(0, len(vv), BS):
+        i, l, a = batch(vv[k:k+BS])
         with torch.autocast("cuda", dtype=torch.float16, enabled=not DRY): tot += model(input_ids=i, attention_mask=a, labels=l).loss.item()
-    model.train(); return tot / max(1, math.ceil(len(val)/BS))
+    model.train(); return tot / max(1, math.ceil(len(vv)/BS))
 train.sort(key=lambda e: len(e[0])); chunks = [train[k:k+BS] for k in range(0, len(train), BS)]; random.shuffle(chunks)
 steps_total = len(chunks) // ACC; warm = 50
 v0 = val_loss(); print("val loss start", round(v0, 4), "optimizer steps per epoch", steps_total, flush=True)
-model.save_pretrained(f"{W}/lora_best")          # a fresh LoRA starts as "no change": if today never beats yesterday, the merged model stays exactly yesterday's
+model.save_pretrained(f"{W}/lora_best")          # starts as yesterday's adapter (or "no change"): if today never beats it, it is passed on as it was
 model.train(); step = 0; best = v0; deadline = (time.time() + 60) if DRY else (T0 + TRAIN_HOURS*3600 + 1800)
 for epoch in range(2):
     for k, ch in enumerate(chunks):
@@ -486,18 +496,17 @@ for epoch in range(2):
         for g in opt.param_groups: g["lr"] = lr
         scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); scaler.step(opt); scaler.update(); opt.zero_grad(set_to_none=True); step += 1
         if step % 25 == 0: print(f"step {step} train loss {loss.item()*ACC:.4f} lr {lr:.2e} {(time.time()-T0)/3600:.2f}h", flush=True)
-        if step % 250 == 0 or (DRY and step % 5 == 0):
+        if step % 150 == 0 or (DRY and step % 5 == 0):
             v = val_loss(); print(f"step {step}: val loss {v:.4f}", flush=True)
             if v < best: best = v; model.save_pretrained(f"{W}/lora_best")
         if time.time() > deadline: break
     if time.time() > deadline: break
 v = val_loss(); print(f"final val loss {v:.4f}", flush=True)
 if v < best: best = v; model.save_pretrained(f"{W}/lora_best")
-from peft import PeftModel
-del model
+del model, opt; gc.collect()
 torch.cuda.empty_cache() if not DRY else None
 base = load_base()
-model = PeftModel.from_pretrained(base, f"{W}/lora_best").merge_and_unload(); model.config.use_cache = False
+model = PeftModel.from_pretrained(base, f"{W}/lora_best"); model.eval(); model.config.use_cache = False   # 4-bit base + best adapter (not merged)
 ft_score = run_tests("david-ai")
 # ---------- master brain: practice in the sandbox, save skills forever, learn from mistakes ----------
 import sqlite3, shutil
@@ -566,13 +575,14 @@ practice = f"{pp}/{len(new_sk) + len(new_mis)}"; print("practice passed", practi
 rolled_back = LINEAGE_BEST is not None and ft_score["score"] < LINEAGE_BEST - 0.03
 if rolled_back:
     print(f"today scored {ft_score['score']} vs best {LINEAGE_BEST}: keeping the best model, today's weights dropped", flush=True)
-    shutil.copytree(START, f"{W}/david-ai-1.5b")
+    shutil.copytree(START, f"{W}/david-ai-9b-lora") if START else shutil.copytree(f"{W}/lora_best", f"{W}/david-ai-9b-lora")
 else:
-    model.save_pretrained(f"{W}/david-ai-1.5b", safe_serialization=True); tok.save_pretrained(f"{W}/david-ai-1.5b")  # merged, ready to use
+    shutil.copytree(f"{W}/lora_best", f"{W}/david-ai-9b-lora")   # the adapter; load it on top of 01-ai/Yi-Coder-9B-Chat
+tok.save_pretrained(f"{W}/david-ai-9b-lora")
 improved = LINEAGE_BEST is None or ft_score["score"] > LINEAGE_BEST
 new_best = ft_score["score"] if improved else LINEAGE_BEST
-json.dump({"model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B-Instruct, daily merged LoRA r64)", "start": START, "day": DAY, "val_loss_start": v0, "best_val_loss": best, "steps": step, "lineage_best": new_best, "plateau": 0 if improved else PLATEAU + 1, "strategy": SID,
-           "rolled_back": rolled_back, "practice_passed": practice, "brain_passed": brain_passed, "links_saved": len(LINKS), "skills_owned": len(SKILLS), "mistakes_to_fix": len(new_mis),
+json.dump({"model": "DAVID-AI 9B (Yi-Coder-9B-Chat, 4-bit QLoRA r32, adapter carried daily)", "base": BASE, "start": START, "day": DAY, "val_loss_start": v0, "best_val_loss": best, "steps": step, "lineage_best": new_best, "plateau": 0 if improved else PLATEAU + 1, "strategy": SID,
+           "rolled_back": bool(rolled_back and START), "practice_passed": practice, "brain_passed": brain_passed, "links_saved": len(LINKS), "skills_owned": len(SKILLS), "mistakes_to_fix": len(new_mis),
            "boosted_lessons": WEAK_LESSONS, **{k: ft_score[k] for k in ("score_version","score","easy","hard","hard_passed","pro","pro_passed","english","code","results")}},
           open(f"{W}/score.json","w"), indent=2)
 sh(f"rm -f {W}/*.parquet; du -sh {W}/*")
