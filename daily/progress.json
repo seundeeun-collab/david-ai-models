@@ -1,0 +1,141 @@
+{
+  "updated_utc": "2027-01-02T03:15Z",
+  "brains": [
+    {
+      "id": "main",
+      "name": "Main brain (English + code)",
+      "best_day": 15,
+      "best_score": 0.843,
+      "days": [
+        {
+          "day": 11,
+          "model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B)",
+          "status": "complete",
+          "score": 0.784,
+          "english": null,
+          "code": null,
+          "hard_passed": "22/33",
+          "pro_passed": "5/13",
+          "val_loss_start": 0.82,
+          "val_loss_end": 0.765,
+          "score_version": 3,
+          "note": "new harder test suite baseline"
+        },
+        {
+          "day": 12,
+          "model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B)",
+          "status": "complete",
+          "score": 0.804,
+          "english": null,
+          "code": null,
+          "hard_passed": "24/33",
+          "pro_passed": "6/13",
+          "val_loss_start": null,
+          "val_loss_end": null,
+          "score_version": 3
+        },
+        {
+          "day": 13,
+          "model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B)",
+          "status": "complete",
+          "score": 0.804,
+          "english": null,
+          "code": null,
+          "hard_passed": "23/33",
+          "pro_passed": "4/13",
+          "val_loss_start": null,
+          "val_loss_end": null,
+          "score_version": 3
+        },
+        {
+          "day": 14,
+          "model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B)",
+          "status": "complete",
+          "score": 0.765,
+          "english": 0.85,
+          "code": 0.74,
+          "hard_passed": "21/33",
+          "pro_passed": "4/13",
+          "val_loss_start": 0.754,
+          "val_loss_end": 0.751,
+          "score_version": 3
+        },
+        {
+          "day": 15,
+          "model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B)",
+          "status": "complete",
+          "score": 0.843,
+          "english": 0.92,
+          "code": 0.82,
+          "hard_passed": "25/33",
+          "pro_passed": "6/13",
+          "val_loss_start": null,
+          "val_loss_end": 0.7631,
+          "score_version": 3,
+          "best": true,
+          "note": "best model so far"
+        },
+        {
+          "day": 16,
+          "model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B)",
+          "status": "complete",
+          "score": 0.804,
+          "english": 0.85,
+          "code": 0.79,
+          "hard_passed": "23/33",
+          "pro_passed": "6/13",
+          "val_loss_start": null,
+          "val_loss_end": null,
+          "score_version": 3,
+          "rolled_back": true,
+          "practice_passed": "74/150",
+          "skills_owned": 74,
+          "mistakes_to_fix": 76
+        },
+        {
+          "day": 17,
+          "model": "DAVID-AI 1.5B (Qwen2.5-Coder-1.5B)",
+          "status": "complete",
+          "score": 0.784,
+          "english": 0.923,
+          "code": 0.737,
+          "hard_passed": "22/33",
+          "pro_passed": "5/13",
+          "val_loss_start": 0.7644,
+          "val_loss_end": 0.7463,
+          "score_version": 3,
+          "rolled_back": true,
+          "practice_passed": "97/226",
+          "skills_owned": 171,
+          "mistakes_to_fix": 129,
+          "brain_passed": "2/6",
+          "skills_learned": 8,
+          "skills_missing": 11,
+          "sample_english": {
+            "prompt": "Fix the grammar: 'She don't like apples and he have two cars.'",
+            "answer": "She doesn't like apples, and he has two cars."
+          },
+          "sample_code": {
+            "prompt": "Write a complete Rust program that prints the sum of the squares of the numbers 1 to 10.",
+            "answer": "fn main() {\n    let mut sum = 0;\n    for i in 1..=10 {\n        sum += i * i;\n    }\n    println!(\"The sum of the squares of the numbers 1 to 10 is {}\", sum);\n}"
+          }
+        },
+        {
+          "day": 18,
+          "model": "DAVID-AI 9B (Yi-Coder-9B-Chat, 4-bit QLoRA)",
+          "status": "running",
+          "score_version": 4,
+          "note": "first 9B session; scores start a new lineage"
+        }
+      ]
+    },
+    {
+      "id": "builder",
+      "name": "Builder brain (builds full apps and websites)",
+      "status": "being prepared",
+      "days": []
+    }
+  ],
+  "prompt_answers": [],
+  "notes": "Real results copied from each Kaggle session's score.json. Days 1-10 used older, easier tests and are not comparable."
+}
