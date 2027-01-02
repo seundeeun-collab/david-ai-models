@@ -1,13 +1,13 @@
 {
-  "day": 17,
-  "kernel": "david-ai-qwen-a",
-  "pushed_utc": "2026-12-30T16:48Z",
+  "day": 18,
+  "kernel": "david-ai-qwen-b",
+  "pushed_utc": "2027-01-02T02:01Z",
   "best_score": 0.843,
   "best_day": 15,
   "best_val_loss": 0.7631,
   "reported_day": 17,
   "best_score_version": 3,
-  "quota_blocked_since": "2027-01-01T02:10Z",
+  "quota_blocked_since": null,
   "course": {
     "name": "Lecturer curriculum v3",
     "start_day": 11,
